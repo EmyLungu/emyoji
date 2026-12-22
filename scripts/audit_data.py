@@ -1,7 +1,8 @@
-from __future__ import annotations
+from typing import Any, cast
 from pathlib import Path
 from collections import Counter, defaultdict
 import hashlib, io, json
+
 import numpy as np
 from PIL import Image
 from datasets import load_dataset
@@ -27,8 +28,10 @@ def dhash64(im: Image.Image, size: int = 8) -> int:
 ds = load_dataset("valhalla/emoji-dataset", split="train")
 rows = []
 
+
 for i, ex in enumerate(ds):
-    orig = ex["image"]
+    row = cast(dict[str, Any], ex)
+    orig = row["image"]
     if not isinstance(orig, Image.Image):
         orig = Image.open(io.BytesIO(orig["bytes"]))
     mode = orig.mode
@@ -61,7 +64,7 @@ for i, ex in enumerate(ds):
         ]
     )
 
-    text = ex.get("text") or ""
+    text = row.get("text") or ""
     rows.append(
         {
             "idx": i,

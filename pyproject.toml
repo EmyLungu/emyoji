@@ -1,7 +1,7 @@
 [project]
 name = "emyoji"
 version = "0.1.0"
-description = "Add your description here"
+description = "Small Diffusion Model for image generation (emojis)"
 readme = "README.md"
 authors = [
     { name = "EmyLungu", email = "lunguemy19@gmail.com" }
