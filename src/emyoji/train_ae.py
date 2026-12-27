@@ -20,6 +20,7 @@ IN_CHANNELS = 3
 BASE = 32
 LATENT_CHANNELS = 4
 IMAGE_SIZE = 64
+DOWNSAMPLE = 2
 
 
 def set_seed(seed: int) -> None:
@@ -187,8 +188,12 @@ def main() -> None:
     )
 
     model = Autoencoder(
-        in_channels=IN_CHANNELS, base=BASE, latent_channels=LATENT_CHANNELS
+        in_channels=IN_CHANNELS,
+        base=BASE,
+        latent_channels=LATENT_CHANNELS,
+        downsample=DOWNSAMPLE,
     ).to(device)
+
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=args.epochs, eta_min=1e-5
@@ -206,6 +211,7 @@ def main() -> None:
         "in_channels": IN_CHANNELS,
         "base": BASE,
         "latent_channels": LATENT_CHANNELS,
+        "downsample": DOWNSAMPLE,
         "image_size": IMAGE_SIZE,
     }
 
