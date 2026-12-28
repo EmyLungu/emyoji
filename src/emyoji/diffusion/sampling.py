@@ -15,7 +15,10 @@ def ddim_sample(
     t_start: Optional[int] = None,
     x0_clip: Optional[float] = 10.0,
     generator: Optional[torch.Generator] = None,
+    prediction: str = "epsilon",
 ) -> torch.Tensor:
+    if prediction not in ("epsilon", "v"):
+        raise ValueError(f"Unsupported prediction: {prediction}")
     model.eval()
 
     if t_start is None:
@@ -34,15 +37,24 @@ def ddim_sample(
             (shape[0],), t_int, device=device, dtype=torch.long
         )
 
-        eps = model(z, t_batch)
-        alpha_t = sched.alphas_cumprod[t_int]
+        out = model(z, t_batch)
+        sqrt_ac_t = sched.sqrt_alphas_cumprod[t_int]
+        sqrt_1m_t = sched.sqrt_one_minus_alphas_cumprod[t_int]
+
+        if prediction == "epsilon":
+            eps = out
+            x0 = (z - sqrt_1m_t * eps) / sqrt_ac_t
+        else:
+            # v = sqrt(alpha_bar) * eps - sqrt(1 - alpha_bar) * x0
+            x0 = sqrt_ac_t * z - sqrt_1m_t * out
+            eps = sqrt_1m_t * z + sqrt_ac_t * out
+
         alpha_prev = (
             sched.alphas_cumprod[t_prev]
             if t_prev >= 0
-            else torch.tensor(1.0, device=device, dtype=alpha_t.dtype)
+            else torch.tensor(1.0, device=device, dtype=torch.float32)
         )
 
-        x0 = (z - (1.0 - alpha_t).sqrt() * eps) / alpha_t.sqrt()
         if x0_clip is not None:
             x0 = x0.clamp(-x0_clip, x0_clip)
         z = alpha_prev.sqrt() * x0 + (1.0 - alpha_prev).sqrt() * eps

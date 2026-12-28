@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from emyoji.diffusion.sampling import ddim_sample
-from emyoji.diffusion.schedule import DiffusionSchedule, q_sample
+from emyoji.diffusion.schedule import DiffusionSchedule, q_sample, v_target
 from emyoji.models.ae import Autoencoder
 from emyoji.models.unet import SmallUNet
 
@@ -21,8 +21,9 @@ LATENT_DIM = 4 * 16 * 16
 UNET_CONFIG = {
     "in_channels": 4,
     "out_channels": 4,
-    "base": 64,
+    "base": 96,
     "time_dim": 512,
+    "attn_resolutions": (8, 4),
 }
 
 
@@ -98,6 +99,7 @@ def sample_fixed(
     num_samples: int,
     steps: int,
     seed: int,
+    prediction: str = "epsilon",
 ) -> torch.Tensor:
     generator = torch.Generator(device=device).manual_seed(seed)
     return ddim_sample(
@@ -107,6 +109,7 @@ def sample_fixed(
         steps=steps,
         device=device,
         generator=generator,
+        prediction=prediction,
     )
 
 
@@ -134,6 +137,7 @@ def evaluate(
     sched: DiffusionSchedule,
     device: str,
     batch_size: int = 128,
+    prediction: str = "epsilon",
 ) -> float:
     was_training = model.training
     model.eval()
@@ -144,8 +148,11 @@ def evaluate(
         t = t_val[i : i + batch_size].to(device)
         noise = noise_val[i : i + batch_size].to(device)
         z_t = q_sample(z0, t, noise, sched)
-        eps = model(z_t, t)
-        total += F.mse_loss(eps, noise, reduction="sum").item()
+        out = model(z_t, t)
+        target = (
+            noise if prediction == "epsilon" else v_target(z0, noise, t, sched)
+        )
+        total += F.mse_loss(out, target, reduction="sum").item()
         count += noise.numel()
     if was_training:
         model.train()
@@ -161,6 +168,7 @@ def train_one_epoch(
     device: str,
     ema_decay: float,
     grad_clip: float,
+    prediction: str = "epsilon",
 ) -> float:
     model.train()
     total = 0.0
@@ -170,8 +178,12 @@ def train_one_epoch(
         noise = torch.randn_like(z0)
         t = torch.randint(0, sched.T, (z0.shape[0],), device=device)
         z_t = q_sample(z0, t, noise, sched)
-        eps = model(z_t, t)
-        loss = F.mse_loss(eps, noise)
+
+        out = model(z_t, t)
+        target = (
+            noise if prediction == "epsilon" else v_target(z0, noise, t, sched)
+        )
+        loss = F.mse_loss(out, target)
         if not torch.isfinite(loss):
             raise RuntimeError("Non-finite diffusion training loss")
 
@@ -218,8 +230,8 @@ def main() -> None:
         "--latent-stats", default="outputs/latents/latent_stats.pt"
     )
     parser.add_argument("--ae-ckpt", default="outputs/ae16/ae_best.pt")
-    parser.add_argument("--out-dir", default="outputs/diffusion_stage2")
-    parser.add_argument("--epochs", type=int, default=300)
+    parser.add_argument("--out-dir", default="outputs/diffusion_v2_vpred")
+    parser.add_argument("--epochs", type=int, default=800)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--min-lr", type=float, default=1e-5)
@@ -230,6 +242,8 @@ def main() -> None:
     parser.add_argument("--sample-every", type=int, default=25)
     parser.add_argument("--sample-steps", type=int, default=50)
     parser.add_argument("--save-every", type=int, default=25)
+    parser.add_argument("--snapshot-every", type=int, default=50)
+    parser.add_argument("--prediction", choices=("epsilon", "v"), default="v")
     parser.add_argument("--final-samples", type=int, default=64)
     parser.add_argument("--seed", type=int, default=SEED)
     args = parser.parse_args()
@@ -304,7 +318,7 @@ def main() -> None:
         "ema_decay": args.ema_decay,
         "grad_clip": args.grad_clip,
         "schedule": {"type": "cosine", "T": sched.T, "s": 0.008},
-        "prediction": "epsilon",
+        "prediction": args.prediction,
         "seed": args.seed,
     }
 
@@ -319,6 +333,7 @@ def main() -> None:
             "latent_std": std,
             "epoch": epoch,
             "metrics": metrics,
+            "prediction": args.prediction,
         }
 
     print(
@@ -346,10 +361,17 @@ def main() -> None:
             device,
             args.ema_decay,
             args.grad_clip,
+            args.prediction,
         )
         lr_sched.step()
         val_mse = evaluate(
-            ema_model, z_val_rep, t_val, noise_val, sched, device
+            ema_model,
+            z_val_rep,
+            t_val,
+            noise_val,
+            sched,
+            device,
+            prediction=args.prediction,
         )
 
         row = {
@@ -374,6 +396,13 @@ def main() -> None:
                 make_checkpoint(epoch, row), out_dir / "diffusion_last.pt"
             )
 
+        if epoch % args.snapshot_every == 0 or epoch == args.epochs:
+            snap_dir = out_dir / "snapshots"
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            snap = make_checkpoint(epoch, row)
+            snap.pop("model")
+            torch.save(snap, snap_dir / f"ema_epoch_{epoch:04d}.pt")
+
         (out_dir / "metrics.json").write_text(
             json.dumps(
                 {
@@ -395,7 +424,13 @@ def main() -> None:
         )
         if need_interval or is_best:
             z_gen = sample_fixed(
-                ema_model, sched, device, 16, args.sample_steps, args.seed + 7
+                ema_model,
+                sched,
+                device,
+                16,
+                args.sample_steps,
+                args.seed + 7,
+                prediction=args.prediction,
             )
             if need_interval:
                 save_latent_grid(
@@ -405,6 +440,13 @@ def main() -> None:
                     std,
                     samples_dir / f"epoch_{epoch:04d}.png",
                     device,
+                )
+                d2, idx = min_sq_dists(z_gen.cpu(), z_train)
+                print(
+                    f"  sample std={z_gen.std().item():.3f} "
+                    f"nn_mse_mean={float((d2 / LATENT_DIM).mean()):.3f} "
+                    f"unique={int(idx.unique().numel())}/{len(idx)}",
+                    flush=True,
                 )
             if is_best:
                 save_latent_grid(
@@ -432,18 +474,24 @@ def main() -> None:
             flush=True,
         )
 
-    # Final evaluation with best EMA checkpoint and fixed noise
-    best_ckpt = torch.load(
-        out_dir / "diffusion_best.pt", map_location=device, weights_only=True
+    # Final evaluation with best EMA checkpoint
+    last_ckpt = torch.load(
+        out_dir / "diffusion_last.pt", map_location=device, weights_only=True
     )
-    best_model = SmallUNet(**best_ckpt["unet_config"]).to(device)
-    best_model.load_state_dict(best_ckpt["ema"])
-    best_model.eval()
+    last_model = SmallUNet(**last_ckpt["unet_config"]).to(device)
+    last_model.load_state_dict(last_ckpt["ema"])
+    last_model.eval()
 
     n_final = max(1, args.final_samples)
     cols = max(1, int(round(n_final**0.5)))
     z_final = sample_fixed(
-        best_model, sched, device, n_final, args.sample_steps, args.seed + 100
+        last_model,
+        sched,
+        device,
+        n_final,
+        args.sample_steps,
+        args.seed + 100,
+        prediction=args.prediction,
     )
     save_latent_grid(
         z_final,
@@ -465,6 +513,7 @@ def main() -> None:
         "sample_nn_mse_min": float((sample_d2 / LATENT_DIM).min()),
         "val_nn_mse_mean": float((val_d2 / LATENT_DIM).mean()),
         "val_nn_mse_median": float((val_d2 / LATENT_DIM).median()),
+        "final_sample_std": float(z_final.std().item()),
         "unique_nearest_train": int(sample_idx.unique().numel()),
     }
     save_latent_grid(
@@ -482,16 +531,18 @@ def main() -> None:
         "n_params": n_params,
         "device": device,
         "epochs": args.epochs,
-        "best_epoch": best_epoch,
-        "best_val_mse_ema": best_val,
+        "prediction": args.prediction,
+        "min_val_epoch": best_epoch,
+        "min_val_mse": best_val,
         "last_train_mse": history[-1]["train_mse"],
         "last_val_mse_ema": history[-1]["val_mse_ema"],
         "seconds": round(time.time() - t0, 1),
         "sample_steps": args.sample_steps,
         "final_samples": str(out_dir / "final_samples.png"),
         "final_nearest_train": str(out_dir / "final_nearest_train.png"),
-        "best_checkpoint": str(out_dir / "diffusion_best.pt"),
+        "min_val_checkpoint": str(out_dir / "diffusion_best.pt"),
         "last_checkpoint": str(out_dir / "diffusion_last.pt"),
+        "snapshot_dir": str(out_dir / "snapshots"),
         "nn_stats": nn_stats,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))

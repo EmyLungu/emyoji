@@ -57,3 +57,14 @@ def q_sample(
     sqrt_ac = sched.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
     sqrt_1m = sched.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
     return sqrt_ac * z0 + sqrt_1m * noise
+
+
+def v_target(
+    z0: torch.Tensor,
+    noise: torch.Tensor,
+    t: torch.Tensor,
+    sched: DiffusionSchedule,
+) -> torch.Tensor:
+    sqrt_ac = sched.sqrt_alphas_cumprod[t].view(-1, 1, 1, 1)
+    sqrt_1m = sched.sqrt_one_minus_alphas_cumprod[t].view(-1, 1, 1, 1)
+    return sqrt_ac * noise - sqrt_1m * z0

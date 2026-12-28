@@ -31,6 +31,38 @@ class ResBlock(nn.Module):
         return h + self.skip(x)
 
 
+class SelfAttention2d(nn.Module):
+    def __init__(self, channels: int, heads: int = 4) -> None:
+        super().__init__()
+        if channels % heads != 0:
+            raise ValueError("Channels must be divisible by heads")
+
+        self.heads = heads
+        self.norm = nn.GroupNorm(8, channels)
+        self.qkv = nn.Conv2d(channels, channels * 3, 1)
+        self.out = nn.Conv2d(channels, channels, 1)
+
+        with torch.no_grad():
+            nn.init.zeros_(self.out.weight)
+            if self.out.bias is not None:
+                nn.init.zeros_(self.out.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        qkv = self.qkv(self.norm(x))
+        q, k, v = qkv.chunk(3, dim=1)
+
+        head_dim = c // self.heads
+        n = h * w
+        q = q.reshape(b, self.heads, head_dim, n).transpose(-1, -2)
+        k = k.reshape(b, self.heads, head_dim, n)
+        v = v.reshape(b, self.heads, head_dim, n).transpose(-1, -2)
+
+        attn = torch.softmax((q @ k) * (head_dim**-0.5), dim=-1)
+        out = (attn @ v).transpose(-1, -2).reshape(b, c, h, w)
+        return x + self.out(out)
+
+
 class SmallUNet(nn.Module):
     def __init__(
         self,
@@ -38,9 +70,11 @@ class SmallUNet(nn.Module):
         out_channels: int = 4,
         base: int = 64,
         time_dim: int = 512,
+        attn_resolutions: tuple[int, ...] = (),
     ) -> None:
         super().__init__()
 
+        self.attn_resolutions = tuple(attn_resolutions)
         self.time_embed = TimeEmbedding(dim=128, hidden_dim=time_dim)
         self.stem = nn.Conv2d(in_channels, base, 3, padding=1)
 
@@ -52,6 +86,17 @@ class SmallUNet(nn.Module):
 
         self.mid1 = ResBlock(base * 2, base * 4, time_dim)
         self.mid2 = ResBlock(base * 4, base * 4, time_dim)
+
+        self.attn8 = (
+            SelfAttention2d(base * 2, heads=4)
+            if 8 in self.attn_resolutions
+            else nn.Identity()
+        )
+        self.attn4 = (
+            SelfAttention2d(base * 4, heads=4)
+            if 4 in self.attn_resolutions
+            else nn.Identity()
+        )
 
         self.up1 = nn.Conv2d(base * 4, base * 2, 3, padding=1)
         self.u1 = ResBlock(base * 4, base * 2, time_dim)
@@ -76,10 +121,12 @@ class SmallUNet(nn.Module):
         h = self.down1(h1)
 
         h2 = self.d2(h, t_emb)
+        h2 = self.attn8(h2)
         h = self.down2(h2)
 
         h = self.mid1(h, t_emb)
         h = self.mid2(h, t_emb)
+        h = self.attn4(h)
 
         h = F.interpolate(h, scale_factor=2, mode="nearest")
         h = self.up1(h)

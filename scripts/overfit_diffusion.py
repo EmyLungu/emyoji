@@ -10,7 +10,7 @@ from PIL import Image
 from torch.nn import functional as F
 
 from emyoji.diffusion.sampling import ddim_sample
-from emyoji.diffusion.schedule import DiffusionSchedule, q_sample
+from emyoji.diffusion.schedule import DiffusionSchedule, q_sample, v_target
 from emyoji.models.ae import Autoencoder
 from emyoji.models.unet import SmallUNet
 
@@ -83,6 +83,11 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=3000)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--sample-steps", type=int, default=50)
+    parser.add_argument("--prediction", choices=("epsilon", "v"), default="v")
+    parser.add_argument("--base", type=int, default=96)
+    parser.add_argument(
+        "--attn-resolutions", type=int, nargs="*", default=[8, 4]
+    )
     parser.add_argument("--loss-threshold", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=SEED)
     args = parser.parse_args()
@@ -113,9 +118,14 @@ def main() -> None:
     batch = z_data.shape[0]
 
     sched = DiffusionSchedule.cosine(T=1000).to(device)
-    model = SmallUNet(in_channels=4, out_channels=4, base=64, time_dim=512).to(
-        device
-    )
+    attn_resolutions = tuple(args.attn_resolutions)
+    model = SmallUNet(
+        in_channels=4,
+        out_channels=4,
+        base=args.base,
+        time_dim=512,
+        attn_resolutions=attn_resolutions,
+    ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     lr_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=args.steps, eta_min=1e-5
@@ -140,8 +150,13 @@ def main() -> None:
         t = torch.randint(0, sched.T, (batch,), device=device)
         z_t = q_sample(z_data, t, noise, sched)
 
-        eps = model(z_t, t)
-        loss = F.mse_loss(eps, noise)
+        out = model(z_t, t)
+        target = (
+            noise
+            if args.prediction == "epsilon"
+            else v_target(z_data, noise, t, sched)
+        )
+        loss = F.mse_loss(out, target)
         if not torch.isfinite(loss):
             raise RuntimeError(f"non-finite diffusion loss at step {step}")
 
@@ -172,6 +187,7 @@ def main() -> None:
         (16, 4, 16, 16),
         steps=args.sample_steps,
         device=device,
+        prediction=args.prediction,
     )
     save_latent_grid(
         z_gen, ae, mean, std, out_dir / "overfit_samples.png", device
@@ -183,9 +199,11 @@ def main() -> None:
             "config": {
                 "in_channels": 4,
                 "out_channels": 4,
-                "base": 64,
+                "base": args.base,
                 "time_dim": 512,
+                "attn_resolutions": list(attn_resolutions),
             },
+            "prediction": args.prediction,
             "steps": args.steps,
             "loss_ema": loss_ema,
         },
