@@ -24,6 +24,7 @@ UNET_CONFIG = {
     "base": 96,
     "time_dim": 512,
     "attn_resolutions": (8, 4),
+    "dropout": 0.1,
 }
 
 
@@ -229,6 +230,9 @@ def main() -> None:
     parser.add_argument(
         "--latent-stats", default="outputs/latents/latent_stats.pt"
     )
+    parser.add_argument(
+        "--latents-ref", default="outputs/latents/latents_train.pt"
+    )
     parser.add_argument("--ae-ckpt", default="outputs/ae16/ae_best.pt")
     parser.add_argument("--out-dir", default="outputs/diffusion_v2_vpred")
     parser.add_argument("--epochs", type=int, default=800)
@@ -261,6 +265,9 @@ def main() -> None:
     z_val = torch.load(
         args.latents_val, map_location="cpu", weights_only=True
     ).float()
+    z_ref = torch.load(
+        args.latents_ref, map_location="cpu", weights_only=True
+    ).float()
     assert (
         z_train.ndim == 4 and tuple(z_train.shape[1:]) == LATENT_SHAPE
     ), z_train.shape
@@ -269,6 +276,9 @@ def main() -> None:
     ), z_val.shape
     assert torch.isfinite(z_train).all(), "non-finite train latents"
     assert torch.isfinite(z_val).all(), "non-finite val latents"
+    assert (
+        z_ref.ndim == 4 and tuple(z_ref.shape[1:]) == LATENT_SHAPE
+    ), z_ref.shape
 
     stats = torch.load(
         args.latent_stats, map_location="cpu", weights_only=True
@@ -441,7 +451,7 @@ def main() -> None:
                     samples_dir / f"epoch_{epoch:04d}.png",
                     device,
                 )
-                d2, idx = min_sq_dists(z_gen.cpu(), z_train)
+                d2, idx = min_sq_dists(z_gen.cpu(), z_ref)
                 print(
                     f"  sample std={z_gen.std().item():.3f} "
                     f"nn_mse_mean={float((d2 / LATENT_DIM).mean()):.3f} "
@@ -504,8 +514,8 @@ def main() -> None:
         n=n_final,
     )
 
-    sample_d2, sample_idx = min_sq_dists(z_final.cpu(), z_train)
-    val_d2, _ = min_sq_dists(z_val, z_train)
+    sample_d2, sample_idx = min_sq_dists(z_final.cpu(), z_ref)
+    val_d2, _ = min_sq_dists(z_val, z_ref)
     nn_stats = {
         "num_samples": int(n_final),
         "sample_nn_mse_mean": float((sample_d2 / LATENT_DIM).mean()),
@@ -517,7 +527,7 @@ def main() -> None:
         "unique_nearest_train": int(sample_idx.unique().numel()),
     }
     save_latent_grid(
-        z_train[sample_idx],
+        z_ref[sample_idx],
         ae,
         mean,
         std,

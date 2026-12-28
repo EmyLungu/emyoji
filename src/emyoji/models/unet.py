@@ -7,7 +7,11 @@ from emyoji.models.emb import TimeEmbedding
 
 class ResBlock(nn.Module):
     def __init__(
-        self, in_channels: int, out_channels: int, time_dim: int
+        self,
+        in_channels: int,
+        out_channels: int,
+        time_dim: int,
+        dropout: float,
     ) -> None:
         super().__init__()
 
@@ -22,17 +26,18 @@ class ResBlock(nn.Module):
         )
         self.act = nn.SiLU()
 
+        self.dropout = nn.Dropout(dropout)
         self.time_proj = nn.Linear(time_dim, out_channels)
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
         h = self.conv1(self.act(self.norm1(x)))
         h = h + self.time_proj(self.act(t_emb))[:, :, None, None]
-        h = self.conv2(self.act(self.norm2(h)))
+        h = self.conv2(self.dropout(self.act(self.norm2(h))))
         return h + self.skip(x)
 
 
 class SelfAttention2d(nn.Module):
-    def __init__(self, channels: int, heads: int = 4) -> None:
+    def __init__(self, channels: int, heads: int, dropout: float) -> None:
         super().__init__()
         if channels % heads != 0:
             raise ValueError("Channels must be divisible by heads")
@@ -41,6 +46,8 @@ class SelfAttention2d(nn.Module):
         self.norm = nn.GroupNorm(8, channels)
         self.qkv = nn.Conv2d(channels, channels * 3, 1)
         self.out = nn.Conv2d(channels, channels, 1)
+
+        self.dropout = nn.Dropout(dropout)
 
         with torch.no_grad():
             nn.init.zeros_(self.out.weight)
@@ -59,6 +66,7 @@ class SelfAttention2d(nn.Module):
         v = v.reshape(b, self.heads, head_dim, n).transpose(-1, -2)
 
         attn = torch.softmax((q @ k) * (head_dim**-0.5), dim=-1)
+        attn = self.dropout(attn)
         out = (attn @ v).transpose(-1, -2).reshape(b, c, h, w)
         return x + self.out(out)
 
@@ -66,10 +74,11 @@ class SelfAttention2d(nn.Module):
 class SmallUNet(nn.Module):
     def __init__(
         self,
-        in_channels: int = 4,
-        out_channels: int = 4,
-        base: int = 64,
-        time_dim: int = 512,
+        in_channels: int,
+        out_channels: int,
+        base: int,
+        time_dim: int,
+        dropout: float = 0.0,
         attn_resolutions: tuple[int, ...] = (),
     ) -> None:
         super().__init__()
@@ -78,31 +87,31 @@ class SmallUNet(nn.Module):
         self.time_embed = TimeEmbedding(dim=128, hidden_dim=time_dim)
         self.stem = nn.Conv2d(in_channels, base, 3, padding=1)
 
-        self.d1 = ResBlock(base, base, time_dim)
+        self.d1 = ResBlock(base, base, time_dim, dropout)
         self.down1 = nn.Conv2d(base, base, 3, stride=2, padding=1)
 
-        self.d2 = ResBlock(base, base * 2, time_dim)
+        self.d2 = ResBlock(base, base * 2, time_dim, dropout)
         self.down2 = nn.Conv2d(base * 2, base * 2, 3, stride=2, padding=1)
 
-        self.mid1 = ResBlock(base * 2, base * 4, time_dim)
-        self.mid2 = ResBlock(base * 4, base * 4, time_dim)
+        self.mid1 = ResBlock(base * 2, base * 4, time_dim, dropout)
+        self.mid2 = ResBlock(base * 4, base * 4, time_dim, dropout)
 
         self.attn8 = (
-            SelfAttention2d(base * 2, heads=4)
+            SelfAttention2d(base * 2, heads=4, dropout=dropout)
             if 8 in self.attn_resolutions
             else nn.Identity()
         )
         self.attn4 = (
-            SelfAttention2d(base * 4, heads=4)
+            SelfAttention2d(base * 4, heads=4, dropout=dropout)
             if 4 in self.attn_resolutions
             else nn.Identity()
         )
 
         self.up1 = nn.Conv2d(base * 4, base * 2, 3, padding=1)
-        self.u1 = ResBlock(base * 4, base * 2, time_dim)
+        self.u1 = ResBlock(base * 4, base * 2, time_dim, dropout)
 
         self.up2 = nn.Conv2d(base * 2, base, 3, padding=1)
-        self.u2 = ResBlock(base * 2, base, time_dim)
+        self.u2 = ResBlock(base * 2, base, time_dim, dropout)
 
         self.out_norm = nn.GroupNorm(8, base)
         self.out_conv = nn.Conv2d(base, out_channels, 3, padding=1)
