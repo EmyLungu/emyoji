@@ -1,64 +1,11 @@
 import argparse
-import math
 from pathlib import Path
 
 import torch
-from torch.nn import functional as F
 
+from emyoji.augment import random_affine_batch
 from emyoji.data import EmojiDataset
 from emyoji.train_diffusion import load_ae
-
-
-def random_affine_batch(
-    x: torch.Tensor,
-    generator: torch.Generator,
-    max_shift_px: float,
-    max_scale: float,
-    max_rot_deg: float,
-    flip_prob: float,
-) -> torch.Tensor:
-    b, _, h, w = x.shape
-
-    angle = (torch.rand(b, generator=generator) * 2.0 - 1.0) * (
-        max_rot_deg * math.pi / 180.0
-    )
-    scale = 1.0 + (torch.rand(b, generator=generator) * 2.0 - 1.0) * max_scale
-    tx = (torch.rand(b, generator=generator) * 2.0 - 1.0) * (
-        2.0 * max_shift_px / w
-    )
-    ty = (torch.rand(b, generator=generator) * 2.0 - 1.0) * (
-        2.0 * max_shift_px / h
-    )
-    flip = torch.where(
-        torch.rand(b, generator=generator) < flip_prob,
-        torch.tensor(-1.0),
-        torch.tensor(1.0),
-    )
-
-    cos = torch.cos(angle) / scale
-    sin = torch.sin(angle) / scale
-
-    theta = torch.zeros(b, 2, 3, dtype=x.dtype)
-    theta[:, 0, 0] = cos * flip
-    theta[:, 0, 1] = -sin
-    theta[:, 0, 2] = tx
-    theta[:, 1, 0] = sin * flip
-    theta[:, 1, 1] = cos
-    theta[:, 1, 2] = ty
-    theta = theta.to(x.device)
-
-    grid = F.affine_grid(theta, list(x.shape), align_corners=False)
-    warped = F.grid_sample(
-        x, grid, mode="bilinear", padding_mode="zeros", align_corners=False
-    )
-
-    ones = torch.ones(b, 1, h, w, device=x.device, dtype=x.dtype)
-    valid = F.grid_sample(
-        ones, grid, mode="bilinear", padding_mode="zeros", align_corners=False
-    )
-
-    # White background is +1.0 in the AE's [-1, 1] input space.
-    return warped + (1.0 - valid) * 1.0
 
 
 @torch.no_grad()

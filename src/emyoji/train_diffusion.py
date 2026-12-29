@@ -10,10 +10,12 @@ from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
+from emyoji.data import EmojiDataset
 from emyoji.diffusion.sampling import ddim_sample
 from emyoji.diffusion.schedule import DiffusionSchedule, q_sample, v_target
 from emyoji.models.ae import Autoencoder
 from emyoji.models.unet import SmallUNet
+from emyoji.augment import random_affine_batch
 
 SEED = 42
 LATENT_SHAPE = (4, 16, 16)
@@ -23,8 +25,10 @@ UNET_CONFIG = {
     "out_channels": 4,
     "base": 96,
     "time_dim": 512,
-    "attn_resolutions": (8, 4),
-    "dropout": 0.1,
+    "attn_resolutions": (16, 8, 4),
+    "dropout": 0.05,
+    "blocks_per_level": 2,
+    "film": True,
 }
 
 
@@ -199,6 +203,62 @@ def train_one_epoch(
     return total / count
 
 
+def train_one_epoch_otf(
+    model: torch.nn.Module,
+    ema_model: torch.nn.Module,
+    loader: DataLoader,
+    opt: torch.optim.Optimizer,
+    sched: DiffusionSchedule,
+    device: str,
+    ema_decay: float,
+    grad_clip: float,
+    prediction: str,
+    ae: Autoencoder,
+    mean_b: torch.Tensor,
+    std_b: torch.Tensor,
+    aug_gen: torch.Generator,
+    aug_views: int,
+    aug_shift_px: float,
+    aug_scale: float,
+    aug_rot_deg: float,
+    aug_flip_prob: float,
+) -> float:
+    model.train()
+    total = 0.0
+    count = 0
+    for x in loader:
+        x = x.to(device)
+        for _ in range(aug_views):
+            x_aug = random_affine_batch(
+                x, aug_gen, aug_shift_px, aug_scale, aug_rot_deg, aug_flip_prob
+            )
+            with torch.no_grad():
+                z0 = ae.encode(x_aug)
+                z0 = ((z0 - mean_b) / std_b).float()
+
+            noise = torch.randn_like(z0)
+            t = torch.randint(0, sched.T, (z0.shape[0],), device=device)
+            z_t = q_sample(z0, t, noise, sched)
+            out = model(z_t, t)
+            target = (
+                noise
+                if prediction == "epsilon"
+                else v_target(z0, noise, t, sched)
+            )
+            loss = F.mse_loss(out, target)
+            if not torch.isfinite(loss):
+                raise RuntimeError("Non-finite diffusion training loss")
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            opt.step()
+            update_ema(ema_model, model, ema_decay)
+            total += loss.item() * z0.numel()
+            count += z0.numel()
+    return total / count
+
+
 def min_sq_dists(
     query: torch.Tensor,
     ref: torch.Tensor,
@@ -250,6 +310,13 @@ def main() -> None:
     parser.add_argument("--prediction", choices=("epsilon", "v"), default="v")
     parser.add_argument("--final-samples", type=int, default=64)
     parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--on-the-fly-aug", action="store_true")
+    parser.add_argument("--data-dir", type=str, default="data/processed")
+    parser.add_argument("--aug-views", type=int, default=4)
+    parser.add_argument("--aug-shift-px", type=float, default=2.0)
+    parser.add_argument("--aug-scale", type=float, default=0.05)
+    parser.add_argument("--aug-rot-deg", type=float, default=4.0)
+    parser.add_argument("--aug-flip-prob", type=float, default=0.0)
     args = parser.parse_args()
 
     set_seed(args.seed)
@@ -259,9 +326,6 @@ def main() -> None:
     samples_dir = out_dir / "samples"
     samples_dir.mkdir(parents=True, exist_ok=True)
 
-    z_train = torch.load(
-        args.latents_train, map_location="cpu", weights_only=True
-    ).float()
     z_val = torch.load(
         args.latents_val, map_location="cpu", weights_only=True
     ).float()
@@ -269,12 +333,8 @@ def main() -> None:
         args.latents_ref, map_location="cpu", weights_only=True
     ).float()
     assert (
-        z_train.ndim == 4 and tuple(z_train.shape[1:]) == LATENT_SHAPE
-    ), z_train.shape
-    assert (
         z_val.ndim == 4 and tuple(z_val.shape[1:]) == LATENT_SHAPE
     ), z_val.shape
-    assert torch.isfinite(z_train).all(), "non-finite train latents"
     assert torch.isfinite(z_val).all(), "non-finite val latents"
     assert (
         z_ref.ndim == 4 and tuple(z_ref.shape[1:]) == LATENT_SHAPE
@@ -285,23 +345,51 @@ def main() -> None:
     )
     mean = stats["mean"].float()
     std = stats["std"].float()
+    mean_b = mean.to(device).view(1, -1, 1, 1)
+    std_b = std.to(device).view(1, -1, 1, 1)
     ae = load_ae(args.ae_ckpt, device)
+
+    loader_gen = torch.Generator().manual_seed(args.seed)
+    if args.on_the_fly_aug:
+        if args.aug_views < 1:
+            raise ValueError("--aug-views must be >= 1")
+        train_ds = EmojiDataset("train", args.data_dir)
+        if len(train_ds) != z_ref.shape[0]:
+            raise ValueError(
+                f"Train image count {len(train_ds)} != reference latents "
+                f"{z_ref.shape[0]}"
+            )
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=0,
+            drop_last=False,
+            generator=loader_gen,
+        )
+        n_train = len(train_ds)
+    else:
+        z_train = torch.load(
+            args.latents_train, map_location="cpu", weights_only=True
+        ).float()
+        assert (
+            z_train.ndim == 4 and tuple(z_train.shape[1:]) == LATENT_SHAPE
+        ), z_train.shape
+        assert torch.isfinite(z_train).all(), "non-finite train latents"
+        train_loader = DataLoader(
+            TensorDataset(z_train),
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=0,
+            drop_last=False,
+            generator=loader_gen,
+        )
+        n_train = len(z_train)
 
     sched = DiffusionSchedule.cosine(T=1000).to(device)
     z_val_rep, t_val, noise_val = build_val_set(
         z_val, sched.T, repeats=args.val_repeats, seed=args.seed + 1
     )
-
-    loader_gen = torch.Generator().manual_seed(args.seed)
-    train_loader = DataLoader(
-        TensorDataset(z_train),
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=0,
-        drop_last=False,
-        generator=loader_gen,
-    )
-
     model = SmallUNet(**UNET_CONFIG).to(device)
     ema_model = SmallUNet(**UNET_CONFIG).to(device)
     ema_model.load_state_dict(model.state_dict())
@@ -330,6 +418,14 @@ def main() -> None:
         "schedule": {"type": "cosine", "T": sched.T, "s": 0.008},
         "prediction": args.prediction,
         "seed": args.seed,
+        "aug": {
+            "mode": "on-the-fly" if args.on_the_fly_aug else "offline",
+            "views": args.aug_views if args.on_the_fly_aug else 1,
+            "shift_px": args.aug_shift_px,
+            "scale": args.aug_scale,
+            "rot_deg": args.aug_rot_deg,
+            "flip_prob": args.aug_flip_prob,
+        },
     }
 
     def make_checkpoint(epoch: int, metrics: dict) -> dict:
@@ -346,10 +442,19 @@ def main() -> None:
             "prediction": args.prediction,
         }
 
+    aug_gen = torch.Generator(device=device).manual_seed(args.seed + 123)
+    aug_msg = "on-the-fly" if args.on_the_fly_aug else "offline"
+    if args.on_the_fly_aug:
+        aug_msg += (
+            f" views={args.aug_views} flip={args.aug_flip_prob} "
+            f"shift={args.aug_shift_px} scale={args.aug_scale} "
+            f"rot={args.aug_rot_deg}"
+        )
+
     print(
-        f"device={device} | params={n_params:,} | train={len(z_train)} "
+        f"device={device} | params={n_params:,} | train={n_train} "
         f"val={len(z_val)} | epochs={args.epochs} batch={args.batch_size} "
-        f"lr={args.lr} ema={args.ema_decay}",
+        f"lr={args.lr} ema={args.ema_decay} | aug={aug_msg}",
         flush=True,
     )
 
@@ -362,17 +467,39 @@ def main() -> None:
         ep0 = time.time()
         lr_now = float(opt.param_groups[0]["lr"])
 
-        train_mse = train_one_epoch(
-            model,
-            ema_model,
-            train_loader,
-            opt,
-            sched,
-            device,
-            args.ema_decay,
-            args.grad_clip,
-            args.prediction,
-        )
+        if args.on_the_fly_aug:
+            train_mse = train_one_epoch_otf(
+                model,
+                ema_model,
+                train_loader,
+                opt,
+                sched,
+                device,
+                args.ema_decay,
+                args.grad_clip,
+                args.prediction,
+                ae,
+                mean_b,
+                std_b,
+                aug_gen,
+                args.aug_views,
+                args.aug_shift_px,
+                args.aug_scale,
+                args.aug_rot_deg,
+                args.aug_flip_prob,
+            )
+        else:
+            train_mse = train_one_epoch(
+                model,
+                ema_model,
+                train_loader,
+                opt,
+                sched,
+                device,
+                args.ema_decay,
+                args.grad_clip,
+                args.prediction,
+            )
         lr_sched.step()
         val_mse = evaluate(
             ema_model,
