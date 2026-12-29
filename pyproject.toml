@@ -1,6 +1,6 @@
 [project]
 name = "emyoji"
-version = "0.1.0"
+version = "0.1.4"
 description = "Small Diffusion Model for image generation (emojis)"
 readme = "README.md"
 authors = [
